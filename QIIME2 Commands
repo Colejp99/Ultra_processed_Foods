@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Amplicon processing in QIIME 2 2023.1 (Methods, "Sample collection and sequencing").
+# Run inside the QIIME 2 2023.1 conda environment:  bash qiime2/run_qiime2.sh
+#
+# Inputs (edit the paths below):
+#   manifests/{site}_manifest.tsv   PairedEndFastqManifestPhred33V2 for each site, sample-id = participant ID
+#   silva-138.2-ssu-nr99-515f-806r-classifier.qza   naive Bayes classifier trained on SILVA 138.2 (99% OTUs),
+#                                                   trimmed to the 515F/806R region (RESCRIPt)
+# Gut and oral samples are denoised separately with identical parameters. QIIME 2 names ASVs by the
+# MD5 hash of their sequence, so an ASV ID shared by gut and oral tables is an identical V4 sequence
+# (used by python/scripts/09_source_tracking.py).
+# Outputs go to data/qiime2_exports/ in the layout expected by python/scripts/03_microbiome_prepare.py.
+set -euo pipefail
+
+MANIFESTS=${MANIFESTS:-data/manifests}
+CLASSIFIER=${CLASSIFIER:-data/reference/silva-138.2-ssu-nr99-515f-806r-classifier.qza}
+WORK=${WORK:-data/qiime2}
+EXPORT=${EXPORT:-data/qiime2_exports}
+THREADS=${THREADS:-8}
+mkdir -p "$WORK" "$EXPORT"
+
+for site in gut16S oral16S gutITS oralITS; do
+  echo "== $site"
+  qiime tools import --type 'SampleData[PairedEndSequencesWithQuality]' \
+    --input-format PairedEndFastqManifestPhred33V2 \
+    --input-path "$MANIFESTS/${site}_manifest.tsv" --output-path "$WORK/${site}_demux.qza"
+
+  if [[ $site == *16S ]]; then
+    # truncation at 210 (forward) and 190 (reverse) nt; maximum expected errors 2
+    TRUNC_F=210; TRUNC_R=190; EE_F=2; EE_R=2
+  else
+    # ITS: no fixed-length truncation (ITS length varies among fungi); maximum expected errors 2 / 4
+    TRUNC_F=0; TRUNC_R=0; EE_F=2; EE_R=4
+  fi
+  qiime dada2 denoise-paired --i-demultiplexed-seqs "$WORK/${site}_demux.qza" \
+    --p-trunc-len-f $TRUNC_F --p-trunc-len-r $TRUNC_R --p-trim-left-f 0 --p-trim-left-r 0 \
+    --p-max-ee-f $EE_F --p-max-ee-r $EE_R --p-trunc-q 2 --p-min-overlap 12 \
+    --p-chimera-method consensus --p-n-threads $THREADS \
+    --o-table "$WORK/${site}_table.qza" --o-representative-sequences "$WORK/${site}_repseqs.qza" \
+    --o-denoising-stats "$WORK/${site}_dada2_stats.qza"
+
+  qiime tools export --input-path "$WORK/${site}_table.qza" --output-path "$WORK/${site}_table_export"
+  biom convert -i "$WORK/${site}_table_export/feature-table.biom" -o "$EXPORT/${site}_table.tsv" --to-tsv
+
+  if [[ $site == *16S ]]; then
+    qiime feature-classifier classify-sklearn --i-classifier "$CLASSIFIER" \
+      --i-reads "$WORK/${site}_repseqs.qza" --p-n-jobs $THREADS --o-classification "$WORK/${site}_taxonomy.qza"
+    qiime tools export --input-path "$WORK/${site}_taxonomy.qza" --output-path "$WORK/${site}_tax_export"
+    cp "$WORK/${site}_tax_export/taxonomy.tsv" "$EXPORT/${site}_taxonomy.tsv"
+    # chloroplast and mitochondrial ASVs are removed in python/scripts/03_microbiome_prepare.py
+    # Faith's PD: MAFFT 7.505 alignment, FastTree 2.1.11, midpoint rooting
+    qiime phylogeny align-to-tree-mafft-fasttree --i-sequences "$WORK/${site}_repseqs.qza" \
+      --p-n-threads $THREADS --o-alignment "$WORK/${site}_aligned.qza" \
+      --o-masked-alignment "$WORK/${site}_masked.qza" --o-tree "$WORK/${site}_unrooted.qza" \
+      --o-rooted-tree "$WORK/${site}_rooted.qza"
+    qiime tools export --input-path "$WORK/${site}_rooted.qza" --output-path "$WORK/${site}_tree_export"
+    cp "$WORK/${site}_tree_export/tree.nwk" "$EXPORT/${site}_rooted_tree.nwk"
+  fi
+done
+echo "exports written to $EXPORT"

@@ -1,0 +1,216 @@
+# ANCOM-BC2 (ANCOMBC 2.4.0) differential abundance for one site.
+# Usage: Rscript ancombc2.R counts.csv meta.csv out_prefix prevalence seed [mode]
+#   mode = all (default) or z_only (only the per-SD exposure models, e.g. the WHO oral-health score)
+#   counts.csv : features (genera or fungal ASVs) x samples, raw counts
+#   meta.csv   : samples x [upf10, age, female, BMI, Q (Q1-Q4), HL (Low/High), and any per-SD nutrients]
+# Models (all adjusted for age and sex):
+#   continuous     : upf10 + age + female                       (primary)
+#   continuous_bmi : upf10 + age + female + BMI
+#   quartile       : Q + age + female (global test and Dunnett contrasts vs Q1)
+#   highlow        : HL + age + female
+#   nutrient_<x>   : <x>_z + age + female for each column ending in _z
+suppressPackageStartupMessages({
+  library(ANCOMBC); library(TreeSummarizedExperiment); library(S4Vectors)
+})
+args <- commandArgs(trailingOnly = TRUE)
+counts <- as.matrix(read.csv(args[1], row.names = 1, check.names = FALSE))
+meta <- read.csv(args[2], row.names = 1, check.names = FALSE, stringsAsFactors = FALSE)
+prefix <- args[3]; prv <- as.numeric(args[4]); seed <- as.integer(args[5])
+mode <- if (length(args) >= 6) args[6] else "all"
+ids <- intersect(colnames(counts), rownames(meta))
+counts <- counts[, ids, drop = FALSE]; meta <- meta[ids, , drop = FALSE]
+if ("Q" %in% names(meta)) meta$Q <- factor(meta$Q, levels = c("Q1", "Q2", "Q3", "Q4"))
+if ("HL" %in% names(meta)) meta$HL <- factor(meta$HL, levels = c("Low", "High"))
+mk <- function(vars) {
+  keep <- complete.cases(meta[, vars, drop = FALSE])
+  TreeSummarizedExperiment(assays = list(counts = counts[, keep, drop = FALSE]),
+                           colData = DataFrame(meta[keep, vars, drop = FALSE]))
+}
+run <- function(name, formula, vars, group = NULL, global = FALSE, dunnet = FALSE) {
+  set.seed(seed)
+  fit <- ancombc2(data = mk(vars), assay_name = "counts", tax_level = NULL,
+                  fix_formula = formula, rand_formula = NULL, p_adj_method = "BH",
+                  pseudo_sens = TRUE, prv_cut = prv, lib_cut = 0, s0_perc = 0.05,
+                  group = group, struc_zero = FALSE, neg_lb = FALSE, alpha = 0.05,
+                  n_cl = 1, verbose = FALSE, global = global, pairwise = FALSE,
+                  dunnet = dunnet, trend = FALSE,
+                  iter_control = list(tol = 1e-2, max_iter = 20, verbose = FALSE),
+                  em_control = list(tol = 1e-5, max_iter = 100),
+                  mdfdr_control = list(fwer_ctrl_method = "holm", B = 100))
+  write.csv(fit$res, paste0(prefix, "_", name, ".csv"), row.names = FALSE)
+  if (!is.null(fit$res_global)) write.csv(fit$res_global, paste0(prefix, "_", name, "_global.csv"), row.names = FALSE)
+  if (!is.null(fit$res_dunn)) write.csv(fit$res_dunn, paste0(prefix, "_", name, "_dunnett.csv"), row.names = FALSE)
+}
+if (mode == "all") {
+run("continuous", "upf10 + age + female", c("upf10", "age", "female"))
+run("continuous_bmi", "upf10 + age + female + BMI", c("upf10", "age", "female", "BMI"))
+run("quartile", "Q + age + female", c("Q", "age", "female"), group = "Q", global = TRUE, dunnet = TRUE)
+run("highlow", "HL + age + female", c("HL", "age", "female"))
+}
+for (z in grep("_z$", names(meta), value = TRUE))
+  run(paste0("nutrient_", z), paste(z, "+ age + female"), c(z, "age", "female"))
+
+# PERMDISP (betadisper + permutest) and Holm-adjusted pairwise PERMANOVA between groups.
+# Usage: Rscript dispersion_pairwise.R dist.csv meta.csv group permutations seed disp.csv pairs.csv
+suppressPackageStartupMessages(library(vegan))
+args <- commandArgs(trailingOnly = TRUE)
+D <- as.matrix(read.csv(args[1], row.names = 1, check.names = FALSE))
+meta <- read.csv(args[2], row.names = 1, check.names = FALSE, stringsAsFactors = FALSE)
+grp <- args[3]; perm <- as.integer(args[4]); seed <- as.integer(args[5])
+ids <- intersect(rownames(D), rownames(meta)[!is.na(meta[[grp]])])
+g <- factor(meta[ids, grp])
+d <- as.dist(D[ids, ids])
+set.seed(seed)
+bd <- betadisper(d, g)
+pt <- permutest(bd, permutations = perm)
+write.csv(data.frame(group = grp, n = length(ids), F = pt$tab[1, "F"], p = pt$tab[1, "Pr(>F)"]),
+          args[6], row.names = FALSE)
+lv <- levels(g); rows <- list()
+if (length(lv) > 2) {
+  for (i in 1:(length(lv) - 1)) for (j in (i + 1):length(lv)) {
+    s <- ids[g %in% c(lv[i], lv[j])]
+    gg <- droplevels(factor(meta[s, grp]))
+    set.seed(seed)
+    a <- adonis2(as.dist(D[s, s]) ~ gg, permutations = perm)
+    rows[[length(rows) + 1]] <- data.frame(a = lv[i], b = lv[j], R2 = a$R2[1], F = a$F[1], p = a[1, "Pr(>F)"])
+  }
+  pr <- do.call(rbind, rows); pr$p_holm <- p.adjust(pr$p, "holm")
+} else pr <- data.frame(a = character(), b = character(), R2 = numeric(), F = numeric(), p = numeric(), p_holm = numeric())
+write.csv(pr, args[7], row.names = FALSE)
+
+# Oral-to-gut source tracking with FEAST (Shenhav et al. 2019; FEAST 0.1.0).
+# Usage: Rscript feast.R gut_counts.csv oral_counts.csv out.csv em_iterations coverage null_runs seed
+#   *_counts.csv: samples (participant IDs) x ASVs; gut and oral denoised identically so a shared
+#   ASV is an identical V4 sequence.
+# For each participant: sink = own gut sample, single source = own oral sample (plus "Unknown").
+# Null: the same sink with a randomly chosen other participant's oral sample (null_runs times).
+suppressPackageStartupMessages(library(FEAST))
+args <- commandArgs(trailingOnly = TRUE)
+gut <- as.matrix(read.csv(args[1], row.names = 1, check.names = FALSE))
+oral <- as.matrix(read.csv(args[2], row.names = 1, check.names = FALSE))
+em <- as.integer(args[4]); cov <- as.integer(args[5]); nnull <- as.integer(args[6]); seed <- as.integer(args[7])
+asv <- union(colnames(gut), colnames(oral))
+pad <- function(m) { out <- matrix(0, nrow(m), length(asv), dimnames = list(rownames(m), asv)); out[, colnames(m)] <- m; out }
+gut <- pad(gut); oral <- pad(oral)
+ids <- intersect(rownames(gut), rownames(oral))
+one <- function(sink_id, source_id) {
+  C <- rbind(oral[source_id, , drop = FALSE], gut[sink_id, , drop = FALSE])
+  rownames(C) <- c("source_oral", "sink_gut")
+  md <- data.frame(Env = c("oral", "gut"), SourceSink = c("Source", "Sink"), id = c(1, 1),
+                   row.names = rownames(C))
+  td <- tempfile(); dir.create(td)
+  res <- FEAST(C = C, metadata = md, different_sources_flag = 0, dir_path = td,
+               outfile = "feast", EM_iterations = em, COVERAGE = cov)
+  as.numeric(res[1, grep("oral", colnames(res))[1]])
+}
+set.seed(seed)
+rows <- lapply(ids, function(i) {
+  own <- one(i, i)
+  others <- sample(setdiff(ids, i), nnull)
+  nulls <- sapply(others, function(o) one(i, o))
+  data.frame(id = i, feast_oral = own, feast_null = mean(nulls), feast_null_sd = sd(nulls))
+})
+write.csv(do.call(rbind, rows), args[3], row.names = FALSE)
+
+# Fisher-Freeman-Halton exact test for an r x c contingency table.
+# Usage: Rscript fisher_exact.R table.csv out.txt
+args <- commandArgs(trailingOnly = TRUE)
+tab <- as.matrix(read.csv(args[1], row.names = 1, check.names = FALSE))
+p <- fisher.test(tab, workspace = 2e8)$p.value
+writeLines(format(p, digits = 15), args[2])
+
+# Install the R packages used in the analysis (versions as reported in the manuscript).
+if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+if (!requireNamespace("remotes", quietly = TRUE)) install.packages("remotes")
+remotes::install_version("vegan", version = "2.7-1", upgrade = "never")
+install.packages("coin")   # version reported in Methods; pin with remotes::install_version() if needed
+install.packages(c("jsonlite", "ape"))
+BiocManager::install(version = "3.18")                       # Bioconductor release for R 4.3
+BiocManager::install(c("ANCOMBC", "Maaslin2", "TreeSummarizedExperiment", "dada2"), update = FALSE)
+remotes::install_github("cozygene/FEAST", upgrade = "never")
+
+# MaAsLin2 (1.18.0) cross-check for continuous UPF intake (and per-SD nutrients).
+# Usage: Rscript maaslin2.R counts.csv meta.csv out_dir prevalence
+# Two normalizations: TSS + LOG and CLR + NONE; linear models adjusted for age and sex.
+suppressPackageStartupMessages(library(Maaslin2))
+args <- commandArgs(trailingOnly = TRUE)
+counts <- read.csv(args[1], row.names = 1, check.names = FALSE)   # features x samples
+meta <- read.csv(args[2], row.names = 1, check.names = FALSE)
+outdir <- args[3]; prv <- as.numeric(args[4])
+ids <- intersect(colnames(counts), rownames(meta))
+dat <- t(counts[, ids]); meta <- meta[ids, , drop = FALSE]
+exposures <- c(intersect("upf10", names(meta)), grep("_z$", names(meta), value = TRUE))
+for (ex in exposures) for (nm in list(c("TSS", "LOG"), c("CLR", "NONE"))) {
+  keep <- complete.cases(meta[, c(ex, "age", "female")])
+  od <- file.path(outdir, paste0(ex, "_", nm[1]))
+  fit <- Maaslin2(input_data = dat[keep, , drop = FALSE], input_metadata = meta[keep, , drop = FALSE],
+                  output = od, fixed_effects = c(ex, "age", "female"),
+                  normalization = nm[1], transform = nm[2], analysis_method = "LM",
+                  min_prevalence = prv, min_abundance = 0, correction = "BH", standardize = FALSE,
+                  plot_heatmap = FALSE, plot_scatter = FALSE, cores = 1)
+  res <- fit$results
+  res$norm <- nm[1]
+  res <- res[res$metadata == ex, ]
+  res$qval_exposure <- p.adjust(res$pval, "BH")   # BH within the exposure term only
+  write.csv(res, paste0(od, "_results.csv"), row.names = FALSE)
+}
+
+# Mantel test (Spearman) and Procrustes (PROTEST, 5 PCoA axes) between two distance matrices.
+# Usage: Rscript mantel_protest.R d1.csv d2.csv permutations seed out.csv
+suppressPackageStartupMessages(library(vegan))
+args <- commandArgs(trailingOnly = TRUE)
+D1 <- as.matrix(read.csv(args[1], row.names = 1, check.names = FALSE))
+D2 <- as.matrix(read.csv(args[2], row.names = 1, check.names = FALSE))
+perm <- as.integer(args[3]); seed <- as.integer(args[4])
+ids <- intersect(rownames(D1), rownames(D2))
+d1 <- as.dist(D1[ids, ids]); d2 <- as.dist(D2[ids, ids])
+set.seed(seed); mt <- mantel(d1, d2, method = "spearman", permutations = perm)
+p1 <- cmdscale(d1, k = 5); p2 <- cmdscale(d2, k = 5)
+set.seed(seed); pr <- protest(p1, p2, permutations = perm)
+write.csv(data.frame(n = length(ids), mantel_r = mt$statistic, mantel_p = mt$signif,
+                     protest_r = pr$t0, protest_p = pr$signif), args[5], row.names = FALSE)
+
+# PERMANOVA (vegan::adonis2) for a list of model specifications on one distance matrix.
+# Usage: Rscript permanova.R dist.csv meta.csv models.json permutations seed out.csv
+# models.json: [{"name": "...", "formula": "~ age + female + upf10", "by": "margin" | "terms",
+#                "subset": ["UPF001", ...] or null}]
+suppressPackageStartupMessages({library(vegan); library(jsonlite)})
+args <- commandArgs(trailingOnly = TRUE)
+D <- as.matrix(read.csv(args[1], row.names = 1, check.names = FALSE))
+meta <- read.csv(args[2], row.names = 1, check.names = FALSE, stringsAsFactors = FALSE)
+models <- fromJSON(args[3], simplifyVector = FALSE)
+perm <- as.integer(args[4]); seed <- as.integer(args[5])
+for (v in c("Q", "HL", "run", "sex", "WHO_tertile")) if (v %in% names(meta)) meta[[v]] <- factor(meta[[v]])
+if ("Q" %in% names(meta)) meta$Q <- factor(meta$Q, levels = c("Q1", "Q2", "Q3", "Q4"))
+if ("HL" %in% names(meta)) meta$HL <- factor(meta$HL, levels = c("Low", "High"))
+res <- list()
+for (m in models) {
+  ids <- intersect(rownames(D), rownames(meta))
+  if (!is.null(m$subset)) ids <- intersect(ids, unlist(m$subset))
+  f <- as.formula(m$formula)
+  vars <- all.vars(f)
+  mm <- meta[ids, vars, drop = FALSE]
+  ok <- complete.cases(mm)
+  ids <- ids[ok]; mm <- droplevels(mm[ok, , drop = FALSE])
+  d <- as.dist(D[ids, ids])
+  f <- update(f, d ~ .)
+  environment(f) <- environment()
+  set.seed(seed)
+  a <- adonis2(f, data = mm, permutations = perm, by = m$by)
+  tab <- as.data.frame(a)
+  tab$term <- rownames(tab)
+  tab$model <- m$name
+  tab$n <- length(ids)
+  res[[length(res) + 1]] <- tab
+}
+out <- do.call(rbind, res)
+names(out) <- sub("Pr\\(>F\\)", "p", names(out))
+write.csv(out[, c("model", "term", "n", "Df", "SumOfSqs", "R2", "F", "p")], args[6], row.names = FALSE)
+
+# Robust Aitchison distance (vegan::vegdist, method = "robust.aitchison") on unrarefied counts.
+# Usage: Rscript robust_aitchison.R counts.csv (samples x features) dist.csv
+suppressPackageStartupMessages(library(vegan))
+args <- commandArgs(trailingOnly = TRUE)
+x <- as.matrix(read.csv(args[1], row.names = 1, check.names = FALSE))
+d <- as.matrix(vegdist(x, method = "robust.aitchison"))
+write.csv(d, args[2])
